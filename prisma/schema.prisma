@@ -1,11 +1,5 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Get a free hosted Postgres database in seconds: `npx create-db`
-
 generator client {
   provider = "prisma-client-js"
- 
 }
 
 datasource db {
@@ -21,4 +15,200 @@ model ContactMessage {
   subject   String
   message   String
   createdAt DateTime @default(now())
+}
+
+model Admin {
+  id        String    @id @default(uuid())
+  name      String
+  email     String    @unique
+  password  String
+  role      AdminRole @default(ADMIN)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}
+
+model Product {
+  productId            String              @id @default(uuid())
+  name                 String
+  productImage         String
+  price                Decimal             @db.Decimal(12, 2)
+  description          String
+  availability         Availability        @default(IN_STOCK)
+  category             Category
+  stockQuantity        Int                 @default(0)
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+  published            Boolean             @default(false)
+  productImagePublicId String?
+  deletedAt            DateTime?
+  isDeleted            Boolean             @default(false)
+  inventoryMovements   InventoryMovement[]
+  orderItems           OrderItem[]
+
+  @@index([isDeleted])
+}
+
+model Order {
+  orderId         String               @id @default(uuid())
+  orderNumber     String               @unique
+  customerName    String
+  customerEmail   String
+  customerPhone   String
+  deliveryAddress String
+  city            String
+  state           String
+  deliveryNote    String?
+  subtotal        Decimal              @db.Decimal(12, 2)
+  deliveryFee     Decimal              @db.Decimal(12, 2)
+  totalAmount     Decimal              @db.Decimal(12, 2)
+  paymentStatus   PaymentStatus        @default(PENDING)
+  orderStatus     OrderStatus          @default(PENDING_PAYMENT)
+  trackingToken   String               @unique
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  items           OrderItem[]
+  statusHistory   OrderStatusHistory[]
+  payments        Payment[]
+
+  @@index([orderStatus])
+  @@index([paymentStatus])
+  @@index([createdAt])
+}
+
+model OrderItem {
+  id        String   @id @default(uuid())
+  orderId   String
+  productId String
+  quantity  Int
+  unitPrice Decimal  @db.Decimal(12, 2)
+  subtotal  Decimal  @db.Decimal(12, 2)
+  createdAt DateTime @default(now())
+  order     Order    @relation(fields: [orderId], references: [orderId], onDelete: Cascade)
+  product   Product  @relation(fields: [productId], references: [productId])
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+model Payment {
+  id           String          @id @default(uuid())
+  orderId      String
+  provider     PaymentProvider
+  reference    String          @unique
+  amount       Decimal         @db.Decimal(12, 2)
+  currency     String          @default("NGN")
+  status       PaymentStatus   @default(PENDING)
+  paidAt       DateTime?
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  refundReason String?
+  refundedAt   DateTime?
+  order        Order           @relation(fields: [orderId], references: [orderId], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model OrderStatusHistory {
+  id        String      @id @default(uuid())
+  orderId   String
+  status    OrderStatus
+  note      String?
+  location  String?
+  createdAt DateTime    @default(now())
+  order     Order       @relation(fields: [orderId], references: [orderId], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+model InventoryMovement {
+  id        String                @id @default(uuid())
+  productId String
+  type      InventoryMovementType
+  quantity  Int
+  reason    String?
+  createdAt DateTime              @default(now())
+  product   Product               @relation(fields: [productId], references: [productId])
+
+  @@index([productId, createdAt])
+  @@index([type])
+}
+
+model Advertisement {
+  id            String   @id @default(uuid())
+  title         String
+  description   String?
+  imageUrl      String
+  link          String?
+  isActive      Boolean  @default(true)
+  displayOrder  Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  imagePublicId String?
+
+  @@index([isActive, displayOrder])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(uuid())
+  adminId   String
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([adminId])
+  @@index([expiresAt])
+}
+
+enum AdminRole {
+  ADMIN
+  STAFF
+  SUPER_ADMIN
+}
+
+enum Availability {
+  IN_STOCK
+  OUT_OF_STOCK
+}
+
+enum Category {
+  SOLAR
+  ELECTRICAL
+  PLUMBING
+  HVAC
+  FIRE_FIGHTING
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAID
+  PROCESSING
+  READY_FOR_DELIVERY
+  SHIPPED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  REFUNDED
+  PROCESSING
+}
+
+enum PaymentProvider {
+  PAYSTACK
+  FLUTTERWAVE
+}
+
+enum InventoryMovementType {
+  INITIAL_STOCK
+  RESTOCK
+  SALE
+  RETURN
+  ADJUSTMENT
 }

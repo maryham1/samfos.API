@@ -1,5 +1,5 @@
-import {prisma} from "../config/db.js";
-import { sendContactEmail } from "../config/sendgrid.js";
+import { prisma } from "../config/db.js";
+import { sendContactEmail } from "../config/resend.js";
 
 export async function createContactMessage(req, res) {
   try {
