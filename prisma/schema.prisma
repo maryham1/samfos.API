@@ -138,7 +138,6 @@ model InventoryMovement {
 model Advertisement {
   id            String   @id @default(uuid())
   title         String
-  description   String?
   imageUrl      String
   link          String?
   isActive      Boolean  @default(true)
@@ -146,17 +145,18 @@ model Advertisement {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   imagePublicId String?
+  description   String?
 
   @@index([isActive, displayOrder])
 }
 
 model PasswordResetToken {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   adminId   String
-  tokenHash String   @unique
+  tokenHash String    @unique
   expiresAt DateTime
   usedAt    DateTime?
-  createdAt DateTime @default(now())
+  createdAt DateTime  @default(now())
 
   @@index([adminId])
   @@index([expiresAt])

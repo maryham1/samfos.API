@@ -39,7 +39,7 @@ const PORT = process.env.PORT || 3001;
 
 app.use(
   cors({
-    origin: ["https://samfos.vercel.app"],
+    origin: ["http://localhost:3000", "https://samfos.vercel.app"],
 
     credentials: true,
   }),
