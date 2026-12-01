@@ -9,13 +9,20 @@ import {
 } from "../config/resend.js";
 
 // ============================================================
-// PAYSTACK CONFIG
+// PAYSTACK CONFIGURATION
 // ============================================================
 
 const PAYSTACK_BASE_URL = "https://api.paystack.co";
 
+const getPaystackHeaders = () => ({
+  Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+  "Content-Type": "application/json",
+});
+
+const isPaystackConfigured = () => Boolean(process.env.PAYSTACK_SECRET_KEY);
+
 // ============================================================
-// HELPER: GENERATE PAYMENT REFERENCE
+// GENERATE PAYMENT REFERENCE
 // ============================================================
 
 const generatePaymentReference = () => {
@@ -25,11 +32,11 @@ const generatePaymentReference = () => {
 };
 
 // ============================================================
-// HELPER: VERIFY PAYSTACK PAYMENT DATA
+// VALIDATE PAYSTACK PAYMENT
 // ============================================================
 
 const validatePaystackPayment = (payment, paystackData) => {
-  if (paystackData.status !== "success") {
+  if (!paystackData || paystackData.status !== "success") {
     throw new Error("PAYMENT_NOT_SUCCESSFUL");
   }
 
@@ -49,14 +56,12 @@ const validatePaystackPayment = (payment, paystackData) => {
 };
 
 // ============================================================
-// HELPER: GET ALREADY PROCESSED ORDER
+// GET COMPLETE ORDER
 // ============================================================
 
 const getProcessedOrder = async (orderId) => {
   return prisma.order.findUnique({
-    where: {
-      orderId,
-    },
+    where: { orderId },
 
     include: {
       items: {
@@ -77,36 +82,26 @@ const getProcessedOrder = async (orderId) => {
 };
 
 // ============================================================
-// HELPER: PROCESS SUCCESSFUL PAYMENT
+// PROCESS SUCCESSFUL PAYMENT
 // ============================================================
 //
-// Both:
+// Called by:
+// 1. Customer payment verification.
+// 2. Optional Paystack webhook.
 //
-// 1. Manual verification
-// 2. Paystack webhook
-//
-// call this function.
-//
-// PROCESSING is used as a temporary lock.
-//
-// Only ONE request can change:
-//
-// PENDING → PROCESSING
-//
-// This prevents webhook + manual verification
-// from deducting stock twice.
+// Responsibilities:
+// - Validate Paystack transaction.
+// - Prevent duplicate processing.
+// - Deduct product stock.
+// - Record inventory movements.
+// - Update payment and order.
+// - Send payment confirmation email.
 //
 // ============================================================
 
 const processSuccessfulPayment = async (reference, paystackData) => {
-  // ----------------------------------------------------------
-  // FIND PAYMENT
-  // ----------------------------------------------------------
-
   const payment = await prisma.payment.findUnique({
-    where: {
-      reference,
-    },
+    where: { reference },
 
     include: {
       order: true,
@@ -117,23 +112,13 @@ const processSuccessfulPayment = async (reference, paystackData) => {
     throw new Error("PAYMENT_RECORD_NOT_FOUND");
   }
 
-  // ----------------------------------------------------------
-  // ALREADY SUCCESSFUL
-  // ----------------------------------------------------------
-
   if (payment.status === "SUCCESS") {
-    const order = await getProcessedOrder(payment.orderId);
-
     return {
       alreadyProcessed: true,
       processing: false,
-      order,
+      order: await getProcessedOrder(payment.orderId),
     };
   }
-
-  // ----------------------------------------------------------
-  // ANOTHER REQUEST IS CURRENTLY PROCESSING IT
-  // ----------------------------------------------------------
 
   if (payment.status === "PROCESSING") {
     return {
@@ -143,24 +128,14 @@ const processSuccessfulPayment = async (reference, paystackData) => {
     };
   }
 
-  // ----------------------------------------------------------
-  // PAYMENT MUST BE PENDING
-  // ----------------------------------------------------------
-
   if (payment.status !== "PENDING") {
     throw new Error("PAYMENT_NOT_PROCESSABLE");
   }
 
-  // ----------------------------------------------------------
-  // VERIFY PAYSTACK DATA BEFORE CLAIMING PAYMENT
-  // ----------------------------------------------------------
-
+  // Verify the actual Paystack response.
   validatePaystackPayment(payment, paystackData);
 
-  // ----------------------------------------------------------
-  // ATOMICALLY CLAIM PAYMENT
-  // ----------------------------------------------------------
-
+  // Atomically claim this payment.
   const claim = await prisma.payment.updateMany({
     where: {
       id: payment.id,
@@ -172,15 +147,9 @@ const processSuccessfulPayment = async (reference, paystackData) => {
     },
   });
 
-  // ----------------------------------------------------------
-  // ANOTHER REQUEST CLAIMED IT FIRST
-  // ----------------------------------------------------------
-
   if (claim.count !== 1) {
     const latestPayment = await prisma.payment.findUnique({
-      where: {
-        id: payment.id,
-      },
+      where: { id: payment.id },
 
       include: {
         order: true,
@@ -188,12 +157,10 @@ const processSuccessfulPayment = async (reference, paystackData) => {
     });
 
     if (latestPayment?.status === "SUCCESS") {
-      const order = await getProcessedOrder(latestPayment.orderId);
-
       return {
         alreadyProcessed: true,
         processing: false,
-        order,
+        order: await getProcessedOrder(latestPayment.orderId),
       };
     }
 
@@ -204,212 +171,171 @@ const processSuccessfulPayment = async (reference, paystackData) => {
     };
   }
 
-  // ----------------------------------------------------------
-  // PROCESS ORDER + INVENTORY
-  // ----------------------------------------------------------
-
   try {
-    const result = await prisma.$transaction(async (tx) => {
-      // --------------------------------------------------
-      // GET CLAIMED PAYMENT
-      // --------------------------------------------------
-
-      const currentPayment = await tx.payment.findUnique({
-        where: {
-          id: payment.id,
-        },
-      });
-
-      if (!currentPayment) {
-        throw new Error("PAYMENT_RECORD_NOT_FOUND");
-      }
-
-      if (currentPayment.status !== "PROCESSING") {
-        throw new Error("PAYMENT_PROCESSING_STATE_INVALID");
-      }
-
-      // --------------------------------------------------
-      // GET ORDER
-      // --------------------------------------------------
-
-      const order = await tx.order.findUnique({
-        where: {
-          orderId: currentPayment.orderId,
-        },
-
-        include: {
-          items: true,
-        },
-      });
-
-      if (!order) {
-        throw new Error("ORDER_NOT_FOUND");
-      }
-
-      if (order.orderStatus === "CANCELLED") {
-        throw new Error("ORDER_CANCELLED");
-      }
-
-      if (order.paymentStatus === "SUCCESS") {
-        throw new Error("ORDER_ALREADY_PAID");
-      }
-
-      // --------------------------------------------------
-      // DEDUCT STOCK
-      // --------------------------------------------------
-
-      for (const item of order.items) {
-        const stockUpdate = await tx.product.updateMany({
+    const result = await prisma.$transaction(
+      async (tx) => {
+        const currentPayment = await tx.payment.findUnique({
           where: {
-            productId: item.productId,
-
-            stockQuantity: {
-              gte: item.quantity,
-            },
-          },
-
-          data: {
-            stockQuantity: {
-              decrement: item.quantity,
-            },
+            id: payment.id,
           },
         });
 
-        if (stockUpdate.count !== 1) {
-          throw new Error(`INSUFFICIENT_STOCK:${item.productId}`);
+        if (!currentPayment) {
+          throw new Error("PAYMENT_RECORD_NOT_FOUND");
         }
 
-        // ------------------------------------------------
-        // GET NEW STOCK
-        // ------------------------------------------------
-
-        const updatedProduct = await tx.product.findUnique({
-          where: {
-            productId: item.productId,
-          },
-
-          select: {
-            stockQuantity: true,
-          },
-        });
-
-        if (!updatedProduct) {
-          throw new Error("PRODUCT_NOT_FOUND");
+        if (currentPayment.status !== "PROCESSING") {
+          throw new Error("PAYMENT_PROCESSING_STATE_INVALID");
         }
 
-        // ------------------------------------------------
-        // UPDATE AVAILABILITY
-        // ------------------------------------------------
-
-        await tx.product.update({
+        const order = await tx.order.findUnique({
           where: {
-            productId: item.productId,
+            orderId: currentPayment.orderId,
+          },
+
+          include: {
+            items: true,
+          },
+        });
+
+        if (!order) {
+          throw new Error("ORDER_NOT_FOUND");
+        }
+
+        if (order.orderStatus === "CANCELLED") {
+          throw new Error("ORDER_CANCELLED");
+        }
+
+        if (order.paymentStatus === "SUCCESS") {
+          throw new Error("ORDER_ALREADY_PAID");
+        }
+
+        // ------------------------------------------------------
+        // DEDUCT PRODUCT STOCK
+        // ------------------------------------------------------
+
+        for (const item of order.items) {
+          const stockUpdate = await tx.product.updateMany({
+            where: {
+              productId: item.productId,
+
+              stockQuantity: {
+                gte: item.quantity,
+              },
+            },
+
+            data: {
+              stockQuantity: {
+                decrement: item.quantity,
+              },
+            },
+          });
+
+          if (stockUpdate.count !== 1) {
+            throw new Error(`INSUFFICIENT_STOCK:${item.productId}`);
+          }
+
+          const updatedProduct = await tx.product.findUnique({
+            where: {
+              productId: item.productId,
+            },
+
+            select: {
+              stockQuantity: true,
+            },
+          });
+
+          if (!updatedProduct) {
+            throw new Error("PRODUCT_NOT_FOUND");
+          }
+
+          await tx.product.update({
+            where: {
+              productId: item.productId,
+            },
+
+            data: {
+              availability:
+                updatedProduct.stockQuantity > 0 ? "IN_STOCK" : "OUT_OF_STOCK",
+            },
+          });
+
+          await tx.inventoryMovement.create({
+            data: {
+              productId: item.productId,
+              type: "SALE",
+              quantity: -item.quantity,
+              reason: `Sold through order ${order.orderNumber}`,
+            },
+          });
+        }
+
+        // ------------------------------------------------------
+        // UPDATE PAYMENT
+        // ------------------------------------------------------
+
+        const updatedPayment = await tx.payment.update({
+          where: {
+            id: currentPayment.id,
           },
 
           data: {
-            availability:
-              updatedProduct.stockQuantity > 0 ? "IN_STOCK" : "OUT_OF_STOCK",
+            status: "SUCCESS",
+
+            paidAt: paystackData.paid_at
+              ? new Date(paystackData.paid_at)
+              : new Date(),
           },
         });
 
-        // ------------------------------------------------
-        // RECORD INVENTORY SALE
-        // ------------------------------------------------
+        // ------------------------------------------------------
+        // UPDATE ORDER
+        // ------------------------------------------------------
 
-        await tx.inventoryMovement.create({
+        const updatedOrder = await tx.order.update({
+          where: {
+            orderId: order.orderId,
+          },
+
           data: {
-            productId: item.productId,
-
-            type: "SALE",
-
-            quantity: -item.quantity,
-
-            reason: `Sold through order ${order.orderNumber}`,
+            paymentStatus: "SUCCESS",
+            orderStatus: "PAID",
           },
         });
-      }
 
-      // --------------------------------------------------
-      // MARK PAYMENT SUCCESSFUL
-      // --------------------------------------------------
+        // ------------------------------------------------------
+        // ORDER STATUS HISTORY
+        // ------------------------------------------------------
 
-      const updatedPayment = await tx.payment.update({
-        where: {
-          id: currentPayment.id,
-        },
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: order.orderId,
+            status: "PAID",
+            note: "Payment successfully verified through Paystack",
+          },
+        });
 
-        data: {
-          status: "SUCCESS",
-
-          paidAt: paystackData.paid_at
-            ? new Date(paystackData.paid_at)
-            : new Date(),
-        },
-      });
-
-      // --------------------------------------------------
-      // MARK ORDER PAID
-      // --------------------------------------------------
-
-      const updatedOrder = await tx.order.update({
-        where: {
-          orderId: order.orderId,
-        },
-
-        data: {
-          paymentStatus: "SUCCESS",
-
-          orderStatus: "PAID",
-        },
-      });
-
-      // --------------------------------------------------
-      // ORDER STATUS HISTORY
-      // --------------------------------------------------
-
-      await tx.orderStatusHistory.create({
-        data: {
-          orderId: order.orderId,
-
-          status: "PAID",
-
-          note: "Payment successfully verified",
-        },
-      });
-
-      return {
-        alreadyProcessed: false,
-
-        processing: false,
-
-        payment: updatedPayment,
-
-        order: updatedOrder,
-      };
-    });
+        return {
+          alreadyProcessed: false,
+          processing: false,
+          payment: updatedPayment,
+          order: updatedOrder,
+        };
+      },
+      {
+        maxWait: 10000,
+        timeout: 30000,
+      },
+    );
 
     // --------------------------------------------------------
-    // GET COMPLETE ORDER FOR EMAIL
-    // --------------------------------------------------------
-    //
-    // The transaction above only returns the basic order.
-    //
-    // Now that the transaction has committed successfully,
-    // fetch the complete order before sending the email.
+    // FETCH COMPLETE ORDER
     // --------------------------------------------------------
 
     const completedOrder = await getProcessedOrder(result.order.orderId);
 
     // --------------------------------------------------------
-    // SEND PAYMENT SUCCESSFUL EMAIL
-    // --------------------------------------------------------
-    //
-    // IMPORTANT:
-    //
-    // Email is sent AFTER the database transaction.
-    //
-    // If resend fails, the successful payment,
-    // stock deduction and order update remain successful.
+    // SEND PAYMENT EMAIL
     // --------------------------------------------------------
 
     try {
@@ -420,44 +346,42 @@ const processSuccessfulPayment = async (reference, paystackData) => {
       );
     } catch (emailError) {
       console.error(
-        "Failed to send payment confirmation email:",
+        "Payment confirmation email failed:",
         emailError.response?.body || emailError.message,
       );
     }
 
-    // Return the complete order
     result.order = completedOrder;
 
     return result;
   } catch (error) {
-    /*
-     * The transaction above rolls back:
-     *
-     * - stock deduction
-     * - SALE movements
-     * - order update
-     *
-     * But PROCESSING was set BEFORE the
-     * transaction.
-     */
+    // The database transaction rolls back stock and order changes.
+    //
+    // Do not mark a Paystack-confirmed transaction as FAILED.
+    // Leave it in PROCESSING for manual reconciliation when the
+    // payment was received but the order could not be completed.
 
-    try {
-      await prisma.payment.updateMany({
-        where: {
-          id: payment.id,
+    const requiresManualReview =
+      error.message?.startsWith("INSUFFICIENT_STOCK:") ||
+      error.message === "ORDER_CANCELLED" ||
+      error.message === "ORDER_ALREADY_PAID";
 
-          status: "PROCESSING",
-        },
+    if (!requiresManualReview) {
+      // A normal database error can be retried by verification.
+      try {
+        await prisma.payment.updateMany({
+          where: {
+            id: payment.id,
+            status: "PROCESSING",
+          },
 
-        data: {
-          status: "FAILED",
-        },
-      });
-    } catch (paymentUpdateError) {
-      console.error(
-        "Unable to update failed payment state:",
-        paymentUpdateError,
-      );
+          data: {
+            status: "PENDING",
+          },
+        });
+      } catch (updateError) {
+        console.error("Unable to restore payment state:", updateError);
+      }
     }
 
     throw error;
@@ -469,8 +393,10 @@ const processSuccessfulPayment = async (reference, paystackData) => {
 // ============================================================
 
 export const initializePayment = async (req, res) => {
+  let payment;
+
   try {
-    const { orderId } = req.body;
+    const { orderId, paymentMethod } = req.body;
 
     if (!orderId) {
       return res.status(400).json({
@@ -479,13 +405,14 @@ export const initializePayment = async (req, res) => {
       });
     }
 
-    // --------------------------------------------------------
-    // CHECK PAYSTACK CONFIG
-    // --------------------------------------------------------
+    if (!["CARD", "BANK_TRANSFER"].includes(paymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: "Select a valid payment method",
+      });
+    }
 
-    if (!process.env.PAYSTACK_SECRET_KEY) {
-      console.error("PAYSTACK_SECRET_KEY is not configured");
-
+    if (!isPaystackConfigured()) {
       return res.status(500).json({
         success: false,
         message: "Payment service is not configured",
@@ -519,10 +446,6 @@ export const initializePayment = async (req, res) => {
       });
     }
 
-    // --------------------------------------------------------
-    // CANCELLED ORDER
-    // --------------------------------------------------------
-
     if (order.orderStatus === "CANCELLED") {
       return res.status(400).json({
         success: false,
@@ -530,13 +453,9 @@ export const initializePayment = async (req, res) => {
       });
     }
 
-    // --------------------------------------------------------
-    // ALREADY PAID
-    // --------------------------------------------------------
-
     if (
       order.paymentStatus === "SUCCESS" ||
-      order.payments.some((payment) => payment.status === "SUCCESS")
+      order.payments.some((item) => item.status === "SUCCESS")
     ) {
       return res.status(409).json({
         success: false,
@@ -544,11 +463,7 @@ export const initializePayment = async (req, res) => {
       });
     }
 
-    // --------------------------------------------------------
-    // PAYMENT CURRENTLY PROCESSING
-    // --------------------------------------------------------
-
-    if (order.payments.some((payment) => payment.status === "PROCESSING")) {
+    if (order.payments.some((item) => item.status === "PROCESSING")) {
       return res.status(409).json({
         success: false,
         message: "A payment for this order is currently being processed",
@@ -556,13 +471,7 @@ export const initializePayment = async (req, res) => {
     }
 
     // --------------------------------------------------------
-    // GENERATE PAYMENT REFERENCE
-    // --------------------------------------------------------
-
-    const reference = generatePaymentReference();
-
-    // --------------------------------------------------------
-    // CALCULATE AMOUNT
+    // VALIDATE AMOUNT
     // --------------------------------------------------------
 
     const amount = Number(order.totalAmount);
@@ -577,89 +486,215 @@ export const initializePayment = async (req, res) => {
     const amountInKobo = Math.round(amount * 100);
 
     // --------------------------------------------------------
-    // CREATE LOCAL PENDING PAYMENT
+    // CREATE LOCAL PAYMENT
     // --------------------------------------------------------
 
-    const payment = await prisma.payment.create({
+    const reference = generatePaymentReference();
+
+    payment = await prisma.payment.create({
       data: {
         orderId: order.orderId,
-
         provider: "PAYSTACK",
-
         reference,
-
         amount: order.totalAmount,
-
         currency: "NGN",
-
         status: "PENDING",
+        paymentMethod,
       },
     });
 
-    try {
-      // ------------------------------------------------------
-      // INITIALIZE PAYSTACK
-      // ------------------------------------------------------
+    // ========================================================
+    // CARD PAYMENT
+    // ========================================================
 
+    if (paymentMethod === "CARD") {
       const response = await axios.post(
         `${PAYSTACK_BASE_URL}/transaction/initialize`,
 
         {
           email: order.customerEmail,
-
           amount: amountInKobo,
-
           reference,
-
           currency: "NGN",
+
+          channels: ["card"],
 
           callback_url: process.env.PAYSTACK_CALLBACK_URL,
 
           metadata: {
             orderId: order.orderId,
-
             orderNumber: order.orderNumber,
+            paymentMethod: "CARD",
           },
         },
 
         {
-          headers: {
-            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-
-            "Content-Type": "application/json",
-          },
-
+          headers: getPaystackHeaders(),
           timeout: 15000,
         },
       );
 
-      if (!response.data?.status || !response.data?.data) {
-        throw new Error("PAYSTACK_INITIALIZATION_FAILED");
+      const transactionData = response.data?.data;
+
+      if (
+        !response.data?.status ||
+        !transactionData?.authorization_url ||
+        !transactionData?.access_code
+      ) {
+        throw new Error(
+          response.data?.message || "PAYSTACK_CARD_INITIALIZATION_FAILED",
+        );
+      }
+
+      // Use Paystack's returned reference when available.
+      const paystackReference = transactionData.reference || reference;
+
+      if (paystackReference !== reference) {
+        await prisma.payment.update({
+          where: {
+            id: payment.id,
+          },
+
+          data: {
+            reference: paystackReference,
+          },
+        });
       }
 
       return res.status(200).json({
         success: true,
-
-        message: "Payment initialized successfully",
+        message: "Card payment initialized successfully",
 
         payment: {
-          reference: payment.reference,
-
-          authorizationUrl: response.data.data.authorization_url,
-
-          accessCode: response.data.data.access_code,
+          reference: paystackReference,
+          paymentMethod: "CARD",
+          authorizationUrl: transactionData.authorization_url,
+          accessCode: transactionData.access_code,
+          status: "PENDING",
         },
       });
-    } catch (paystackError) {
-      console.error(
-        "Paystack initialization error:",
-        paystackError.response?.data || paystackError.message,
+    }
+
+    // ========================================================
+    // BANK TRANSFER PAYMENT
+    // ========================================================
+
+    if (paymentMethod === "BANK_TRANSFER") {
+      // Temporary account valid for 24 hours.
+      // This matches the intended checkout experience.
+      const accountExpiresAt = new Date(
+        Date.now() + 24 * 60 * 60 * 1000,
+      ).toISOString();
+
+      const response = await axios.post(
+        `${PAYSTACK_BASE_URL}/charge`,
+
+        {
+          email: order.customerEmail,
+          amount: amountInKobo,
+          reference,
+          currency: "NGN",
+
+          bank_transfer: {
+            account_expires_at: accountExpiresAt,
+          },
+
+          metadata: {
+            orderId: order.orderId,
+            orderNumber: order.orderNumber,
+            paymentMethod: "BANK_TRANSFER",
+          },
+        },
+
+        {
+          headers: getPaystackHeaders(),
+          timeout: 15000,
+        },
       );
 
+      const transferData = response.data?.data;
+
+      if (!response.data?.status || !transferData) {
+        throw new Error(
+          response.data?.message || "PAYSTACK_TRANSFER_INITIALIZATION_FAILED",
+        );
+      }
+
+      if (
+        transferData.status !== "pending_bank_transfer" ||
+        !transferData.reference ||
+        !transferData.account_number ||
+        !transferData.bank?.name
+      ) {
+        throw new Error(
+          "Paystack did not return the expected bank transfer details",
+        );
+      }
+
+      // ------------------------------------------------------
+      // SAVE PAYSTACK TRANSFER DETAILS
+      // ------------------------------------------------------
+
+      const updatedPayment = await prisma.payment.update({
+        where: {
+          id: payment.id,
+        },
+
+        data: {
+          reference: transferData.reference,
+          bankName: transferData.bank.name,
+          accountName: transferData.account_name || null,
+          accountNumber: transferData.account_number,
+
+          accountExpiresAt: transferData.account_expires_at
+            ? new Date(transferData.account_expires_at)
+            : new Date(accountExpiresAt),
+        },
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Bank transfer initialized successfully",
+
+        payment: {
+          reference: updatedPayment.reference,
+          paymentMethod: "BANK_TRANSFER",
+          status: "PENDING",
+
+          amount: Number(updatedPayment.amount),
+          currency: updatedPayment.currency,
+
+          bankName: updatedPayment.bankName,
+          accountName: updatedPayment.accountName,
+          accountNumber: updatedPayment.accountNumber,
+
+          accountExpiresAt:
+            updatedPayment.accountExpiresAt?.toISOString() || null,
+
+          displayText:
+            transferData.display_text ||
+            "Please make a transfer to the account specified.",
+        },
+      });
+    }
+  } catch (error) {
+    console.error(
+      "Initialize payment error:",
+      error.response?.data || error.message,
+    );
+
+    // Do not mark a payment failed if Paystack may have created
+    // a charge but our connection timed out. Leave it pending
+    // for reconciliation rather than creating a false failure.
+
+    if (payment?.id && !error.response) {
+      console.warn(
+        `Payment initialization needs reconciliation: ${payment.reference}`,
+      );
+    } else if (payment?.id) {
       await prisma.payment.updateMany({
         where: {
           id: payment.id,
-
           status: "PENDING",
         },
 
@@ -667,19 +702,15 @@ export const initializePayment = async (req, res) => {
           status: "FAILED",
         },
       });
-
-      return res.status(502).json({
-        success: false,
-
-        message: "Unable to initialize payment with Paystack",
-      });
     }
-  } catch (error) {
-    console.error("Initialize payment error:", error);
 
-    return res.status(500).json({
+    return res.status(502).json({
       success: false,
-      message: "Unable to initialize payment",
+
+      message:
+        error.response?.data?.message ||
+        error.message ||
+        "Unable to initialize payment with Paystack",
     });
   }
 };
@@ -696,6 +727,13 @@ export const verifyPayment = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Payment reference is required",
+      });
+    }
+
+    if (!isPaystackConfigured()) {
+      return res.status(500).json({
+        success: false,
+        message: "Payment service is not configured",
       });
     }
 
@@ -727,10 +765,9 @@ export const verifyPayment = async (req, res) => {
     if (localPayment.status === "SUCCESS") {
       return res.status(200).json({
         success: true,
-
+        paymentStatus: "SUCCESS",
         message: "Payment already verified",
-
-        order: localPayment.order,
+        order: await getProcessedOrder(localPayment.orderId),
       });
     }
 
@@ -741,10 +778,17 @@ export const verifyPayment = async (req, res) => {
     if (localPayment.status === "PROCESSING") {
       return res.status(202).json({
         success: true,
-
         processing: true,
-
+        paymentStatus: "PROCESSING",
         message: "Payment is currently being processed",
+      });
+    }
+
+    if (localPayment.status === "FAILED") {
+      return res.status(400).json({
+        success: false,
+        paymentStatus: "FAILED",
+        message: "This payment has failed. Please initiate a new payment.",
       });
     }
 
@@ -752,33 +796,85 @@ export const verifyPayment = async (req, res) => {
     // VERIFY WITH PAYSTACK
     // --------------------------------------------------------
 
-    const response = await axios.get(
-      `${PAYSTACK_BASE_URL}/transaction/verify/${encodeURIComponent(
-        reference,
-      )}`,
+    let response;
 
-      {
-        headers: {
-          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+    if (localPayment.paymentMethod === "BANK_TRANSFER") {
+      // Check the pending Paystack bank-transfer charge.
+      response = await axios.get(
+        `${PAYSTACK_BASE_URL}/charge/${encodeURIComponent(reference)}`,
+
+        {
+          headers: getPaystackHeaders(),
+          timeout: 15000,
         },
+      );
+    } else {
+      // Verify card transaction.
+      response = await axios.get(
+        `${PAYSTACK_BASE_URL}/transaction/verify/${encodeURIComponent(reference)}`,
 
-        timeout: 15000,
-      },
-    );
+        {
+          headers: getPaystackHeaders(),
+          timeout: 15000,
+        },
+      );
+    }
 
     const paystackData = response.data?.data;
 
-    if (!paystackData) {
-      return res.status(400).json({
+    if (!response.data?.status || !paystackData) {
+      return res.status(502).json({
         success: false,
-        message: "Unable to verify payment",
+        message: "Unable to retrieve payment status from Paystack",
       });
     }
 
-    if (paystackData.status !== "success") {
+    // --------------------------------------------------------
+    // PENDING PAYMENT
+    // --------------------------------------------------------
+
+    if (
+      [
+        "pending",
+        "pending_bank_transfer",
+        "ongoing",
+        "processing",
+        "otp",
+        "send_otp",
+        "send_pin",
+        "send_birthday",
+        "send_phone",
+        "send_address",
+      ].includes(paystackData.status)
+    ) {
+      return res.status(202).json({
+        success: true,
+        processing: false,
+        paymentStatus: "PENDING",
+        message: "Payment is awaiting confirmation from Paystack",
+      });
+    }
+
+    // --------------------------------------------------------
+    // FAILED PAYMENT
+    // --------------------------------------------------------
+
+    if (["failed", "abandoned", "reversed"].includes(paystackData.status)) {
+      await prisma.payment.updateMany({
+        where: {
+          id: localPayment.id,
+          status: "PENDING",
+        },
+
+        data: {
+          status: "FAILED",
+        },
+      });
+
       return res.status(400).json({
         success: false,
-        message: "Payment has not been completed successfully",
+        paymentStatus: "FAILED",
+        message: "Payment was not successful",
       });
     }
 
@@ -786,14 +882,21 @@ export const verifyPayment = async (req, res) => {
     // PROCESS SUCCESSFUL PAYMENT
     // --------------------------------------------------------
 
+    if (paystackData.status !== "success") {
+      return res.status(202).json({
+        success: true,
+        paymentStatus: "PENDING",
+        message: "Payment is awaiting confirmation from Paystack",
+      });
+    }
+
     const result = await processSuccessfulPayment(reference, paystackData);
 
     if (result.processing) {
       return res.status(202).json({
         success: true,
-
         processing: true,
-
+        paymentStatus: "PROCESSING",
         message: "Payment is currently being processed",
       });
     }
@@ -805,6 +908,7 @@ export const verifyPayment = async (req, res) => {
         ? "Payment already processed"
         : "Payment verified successfully",
 
+      paymentStatus: "SUCCESS",
       order: result.order,
     });
   } catch (error) {
@@ -813,102 +917,80 @@ export const verifyPayment = async (req, res) => {
       error.response?.data || error.message,
     );
 
-    // --------------------------------------------------------
-    // STOCK CONFLICT
-    // --------------------------------------------------------
-
     if (error.message?.startsWith("INSUFFICIENT_STOCK:")) {
       return res.status(409).json({
         success: false,
-
         requiresRefund: true,
 
         message:
-          "Payment was successful, but one or more products are no longer available. This payment requires refund or manual review.",
+          "Paystack confirmed payment, but one or more products are no longer available. This payment requires manual review or refund.",
       });
     }
-
-    // --------------------------------------------------------
-    // AMOUNT MISMATCH
-    // --------------------------------------------------------
 
     if (error.message === "PAYMENT_AMOUNT_MISMATCH") {
       return res.status(400).json({
         success: false,
-
         message: "Payment amount does not match the order total",
       });
     }
 
-    // --------------------------------------------------------
-    // CURRENCY MISMATCH
-    // --------------------------------------------------------
-
     if (error.message === "PAYMENT_CURRENCY_MISMATCH") {
       return res.status(400).json({
         success: false,
-
         message: "Payment currency does not match the expected currency",
       });
     }
 
-    // --------------------------------------------------------
-    // REFERENCE MISMATCH
-    // --------------------------------------------------------
-
     if (error.message === "PAYMENT_REFERENCE_MISMATCH") {
       return res.status(400).json({
         success: false,
-
         message: "Payment reference does not match",
       });
     }
 
-    // --------------------------------------------------------
-    // PAYMENT NOT SUCCESSFUL
-    // --------------------------------------------------------
-
     if (error.message === "PAYMENT_NOT_SUCCESSFUL") {
       return res.status(400).json({
         success: false,
-
         message: "Payment has not been completed successfully",
       });
     }
 
-    // --------------------------------------------------------
-    // ORDER CANCELLED
-    // --------------------------------------------------------
-
-    if (error.message === "ORDER_CANCELLED") {
+    if (
+      error.message === "ORDER_CANCELLED" ||
+      error.message === "ORDER_ALREADY_PAID"
+    ) {
       return res.status(409).json({
         success: false,
-
         requiresRefund: true,
 
         message:
-          "Payment was received for a cancelled order. Manual review or refund is required.",
+          "Paystack received payment for an order that cannot be processed. Manual review or refund is required.",
       });
     }
 
-    return res.status(500).json({
+    return res.status(502).json({
       success: false,
-
-      message: "Unable to verify payment",
+      message:
+        error.response?.data?.message ||
+        "Unable to verify payment with Paystack",
     });
   }
 };
 
 // ============================================================
-// PAYSTACK WEBHOOK
+// OPTIONAL PAYSTACK WEBHOOK
+// ============================================================
+//
+// The application does not depend on this webhook for payment
+// confirmation. Customer verification/polling can confirm payments.
+//
+// Keep this endpoint as a backup if you configure a public webhook
+// URL later.
+//
 // ============================================================
 
 export const paystackWebhook = async (req, res) => {
   try {
-    // --------------------------------------------------------
-    // VERIFY SIGNATURE
-    // --------------------------------------------------------
-
     const signature = req.headers["x-paystack-signature"];
 
     if (!signature) {
@@ -917,13 +999,10 @@ export const paystackWebhook = async (req, res) => {
 
     if (!req.rawBody) {
       console.error("Paystack webhook raw body is missing");
-
       return res.sendStatus(500);
     }
 
-    if (!process.env.PAYSTACK_SECRET_KEY) {
-      console.error("PAYSTACK_SECRET_KEY is missing");
-
+    if (!isPaystackConfigured()) {
       return res.sendStatus(500);
     }
 
@@ -933,7 +1012,6 @@ export const paystackWebhook = async (req, res) => {
       .digest("hex");
 
     const hashBuffer = Buffer.from(hash);
-
     const signatureBuffer = Buffer.from(signature);
 
     if (
@@ -943,29 +1021,13 @@ export const paystackWebhook = async (req, res) => {
       return res.sendStatus(401);
     }
 
-    // --------------------------------------------------------
-    // EVENT
-    // --------------------------------------------------------
-
     const event = req.body;
-
-    if (event.event !== "charge.success") {
-      return res.sendStatus(200);
-    }
-
     const paystackData = event.data;
-
     const reference = paystackData?.reference;
 
     if (!reference) {
-      console.error("Paystack webhook has no payment reference");
-
       return res.sendStatus(200);
     }
-
-    // --------------------------------------------------------
-    // FIND LOCAL PAYMENT
-    // --------------------------------------------------------
 
     const payment = await prisma.payment.findUnique({
       where: {
@@ -974,59 +1036,43 @@ export const paystackWebhook = async (req, res) => {
     });
 
     if (!payment) {
-      console.error("Webhook payment not found:", reference);
-
+      console.warn("Webhook payment not found:", reference);
       return res.sendStatus(200);
     }
 
-    // --------------------------------------------------------
-    // ALREADY PROCESSED
-    // --------------------------------------------------------
-
-    if (payment.status === "SUCCESS") {
-      return res.sendStatus(200);
-    }
-
-    // --------------------------------------------------------
-    // ANOTHER REQUEST IS PROCESSING IT
-    // --------------------------------------------------------
-
-    if (payment.status === "PROCESSING") {
-      return res.sendStatus(200);
-    }
-
-    // --------------------------------------------------------
-    // PROCESS PAYMENT
-    // --------------------------------------------------------
-
-    try {
-      await processSuccessfulPayment(reference, paystackData);
-    } catch (processingError) {
-      console.error(
-        "Webhook payment processing error:",
-        processingError.message,
-      );
-
-      if (processingError.message?.startsWith("INSUFFICIENT_STOCK:")) {
-        console.error(
-          `Paid order requires refund because of insufficient stock. Reference: ${reference}`,
-        );
-
+    if (event.event === "charge.success") {
+      if (payment.status === "SUCCESS" || payment.status === "PROCESSING") {
         return res.sendStatus(200);
       }
 
-      if (
-        processingError.message === "ORDER_CANCELLED" ||
-        processingError.message === "ORDER_ALREADY_PAID"
-      ) {
+      try {
+        await processSuccessfulPayment(reference, paystackData);
+        return res.sendStatus(200);
+      } catch (processingError) {
         console.error(
-          `Payment requires manual review/refund. Reference: ${reference}`,
+          "Webhook payment processing error:",
+          processingError.message,
         );
 
-        return res.sendStatus(200);
+        return res.sendStatus(500);
+      }
+    }
+
+    if (event.event === "bank.transfer.rejected") {
+      if (payment.status === "PENDING") {
+        await prisma.payment.updateMany({
+          where: {
+            id: payment.id,
+            status: "PENDING",
+          },
+
+          data: {
+            status: "FAILED",
+          },
+        });
       }
 
-      return res.sendStatus(500);
+      return res.sendStatus(200);
     }
 
     return res.sendStatus(200);
@@ -1036,7 +1082,6 @@ export const paystackWebhook = async (req, res) => {
     return res.sendStatus(500);
   }
 };
-
 // ============================================================
 // REFUND PAYMENT - ADMIN
 // ============================================================
@@ -1045,26 +1090,18 @@ export const refundPayment = async (req, res) => {
   try {
     const { reference } = req.params;
 
-    const { reason = "Refund requested by administrator" } = req.body;
-
-    // --------------------------------------------------------
-    // VALIDATION
-    // --------------------------------------------------------
+    const { reason = "Refund requested by administrator" } = req.body || {};
 
     if (!reference) {
       return res.status(400).json({
         success: false,
-
         message: "Payment reference is required",
       });
     }
 
-    if (!process.env.PAYSTACK_SECRET_KEY) {
-      console.error("PAYSTACK_SECRET_KEY is not configured");
-
+    if (!isPaystackConfigured()) {
       return res.status(500).json({
         success: false,
-
         message: "Payment service is not configured",
       });
     }
@@ -1086,31 +1123,27 @@ export const refundPayment = async (req, res) => {
     if (!payment) {
       return res.status(404).json({
         success: false,
-
         message: "Payment record not found",
       });
     }
 
-    // --------------------------------------------------------
-    // ALREADY REFUNDED
-    // --------------------------------------------------------
+    if (payment.provider !== "PAYSTACK") {
+      return res.status(400).json({
+        success: false,
+        message: "This payment was not processed by Paystack",
+      });
+    }
 
     if (payment.status === "REFUNDED") {
       return res.status(409).json({
         success: false,
-
         message: "This payment has already been refunded",
       });
     }
 
-    // --------------------------------------------------------
-    // ONLY PAID PAYMENTS CAN BE REFUNDED
-    // --------------------------------------------------------
-
     if (payment.status !== "SUCCESS" && payment.status !== "FAILED") {
       return res.status(400).json({
         success: false,
-
         message: "This payment cannot be refunded in its current state",
       });
     }
@@ -1120,15 +1153,10 @@ export const refundPayment = async (req, res) => {
     // --------------------------------------------------------
 
     const verificationResponse = await axios.get(
-      `${PAYSTACK_BASE_URL}/transaction/verify/${encodeURIComponent(
-        reference,
-      )}`,
+      `${PAYSTACK_BASE_URL}/transaction/verify/${encodeURIComponent(reference)}`,
 
       {
-        headers: {
-          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-        },
-
+        headers: getPaystackHeaders(),
         timeout: 15000,
       },
     );
@@ -1138,7 +1166,6 @@ export const refundPayment = async (req, res) => {
     if (!transaction || transaction.status !== "success") {
       return res.status(400).json({
         success: false,
-
         message: "Paystack does not show this transaction as successfully paid",
       });
     }
@@ -1152,13 +1179,12 @@ export const refundPayment = async (req, res) => {
     if (Number(transaction.amount) !== expectedAmountInKobo) {
       return res.status(409).json({
         success: false,
-
         message: "Paystack transaction amount does not match the local payment",
       });
     }
 
     // --------------------------------------------------------
-    // REQUEST REFUND FROM PAYSTACK
+    // REQUEST REFUND
     // --------------------------------------------------------
 
     const refundResponse = await axios.post(
@@ -1169,12 +1195,7 @@ export const refundPayment = async (req, res) => {
       },
 
       {
-        headers: {
-          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-
-          "Content-Type": "application/json",
-        },
-
+        headers: getPaystackHeaders(),
         timeout: 15000,
       },
     );
@@ -1182,13 +1203,11 @@ export const refundPayment = async (req, res) => {
     if (!refundResponse.data?.status || !refundResponse.data?.data) {
       return res.status(502).json({
         success: false,
-
         message: "Paystack could not process the refund request",
       });
     }
 
     const refund = refundResponse.data.data;
-
     const refundStatus = String(refund.status || "").toLowerCase();
 
     // --------------------------------------------------------
@@ -1196,79 +1215,77 @@ export const refundPayment = async (req, res) => {
     // --------------------------------------------------------
 
     if (refundStatus === "processed") {
-      const updatedPayment = await prisma.payment.update({
-        where: {
-          id: payment.id,
+      const refundReason =
+        reason?.trim() || "Refund requested by administrator";
+
+      const result = await prisma.$transaction(
+        async (tx) => {
+          const updatedPayment = await tx.payment.update({
+            where: {
+              id: payment.id,
+            },
+
+            data: {
+              status: "REFUNDED",
+              refundedAt: new Date(),
+              refundReason,
+            },
+          });
+
+          const refundedOrder = await tx.order.update({
+            where: {
+              orderId: payment.orderId,
+            },
+
+            data: {
+              paymentStatus: "REFUNDED",
+              orderStatus: "CANCELLED",
+            },
+          });
+
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: payment.orderId,
+              status: "CANCELLED",
+              note: `Payment refunded. ${refundReason}`,
+            },
+          });
+
+          return {
+            updatedPayment,
+            refundedOrder,
+          };
         },
-
-        data: {
-          status: "REFUNDED",
-
-          refundedAt: new Date(),
-
-          refundReason: reason?.trim() || "Refund requested by administrator",
+        {
+          maxWait: 10000,
+          timeout: 30000,
         },
-      });
+      );
 
       // ------------------------------------------------------
-      // UPDATE ORDER
-      // ------------------------------------------------------
-
-      const refundedOrder = await prisma.order.update({
-        where: {
-          orderId: payment.orderId,
-        },
-
-        data: {
-          paymentStatus: "REFUNDED",
-
-          orderStatus: "CANCELLED",
-        },
-      });
-
-      // ------------------------------------------------------
-      // ORDER STATUS HISTORY
-      // ------------------------------------------------------
-
-      await prisma.orderStatusHistory.create({
-        data: {
-          orderId: payment.orderId,
-
-          status: "CANCELLED",
-
-          note: `Payment refunded. ${
-            reason?.trim() || "Refund requested by administrator"
-          }`,
-        },
-      });
-
-      // ------------------------------------------------------
-      // SEND REFUND COMPLETED EMAIL
-      // ------------------------------------------------------
-      //
-      // Only send this email after Paystack reports
-      // that the refund is processed.
+      // SEND REFUND EMAIL
       // ------------------------------------------------------
 
       try {
-        await sendRefundCompletedEmail(refundedOrder, updatedPayment);
+        await sendRefundCompletedEmail(
+          result.refundedOrder,
+          result.updatedPayment,
+        );
 
         console.log(
-          `Refund confirmation email sent to ${refundedOrder.customerEmail}`,
+          `Refund confirmation email sent to ${result.refundedOrder.customerEmail}`,
         );
       } catch (emailError) {
         console.error(
-          "Failed to send refund confirmation email:",
+          "Refund confirmation email failed:",
           emailError.response?.body || emailError.message,
         );
       }
 
       return res.status(200).json({
         success: true,
-
         message: "Payment refunded successfully",
-
-        payment: updatedPayment,
+        payment: result.updatedPayment,
       });
     }
 
@@ -1278,7 +1295,6 @@ export const refundPayment = async (req, res) => {
 
     return res.status(202).json({
       success: true,
-
       refundPending: true,
 
       message:
@@ -1286,7 +1302,6 @@ export const refundPayment = async (req, res) => {
 
       refund: {
         status: refund.status,
-
         id: refund.id ?? null,
       },
     });
@@ -1298,7 +1313,6 @@ export const refundPayment = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-
       message: "Unable to process refund",
     });
   }

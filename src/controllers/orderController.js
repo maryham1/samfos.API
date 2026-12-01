@@ -2,10 +2,7 @@ import crypto from "crypto";
 
 import { prisma } from "../config/db.js";
 
-import {
-  sendOrderCreatedEmail,
-  sendOrderStatusEmail,
-} from "../config/resend.js";
+import { sendOrderStatusEmail } from "../config/resend.js";
 
 // ============================================================
 // CONSTANTS
@@ -294,21 +291,6 @@ export const createOrder = async (req, res) => {
         statusHistory: true,
       },
     });
-
-    // --------------------------------------------------------
-    // Send order created email
-    // --------------------------------------------------------
-
-    try {
-      await sendOrderCreatedEmail(order);
-
-      console.log(`Order confirmation email sent to ${order.customerEmail}`);
-    } catch (emailError) {
-      console.error(
-        "Failed to send order confirmation email:",
-        emailError.response?.body || emailError.message,
-      );
-    }
 
     // --------------------------------------------------------
     // Response
@@ -740,6 +722,67 @@ export const cancelOrder = async (req, res) => {
   }
 };
 
+// ============================================================
+// DELETE DELIVERED ORDER - ADMIN
+// ============================================================
+
+export const deleteDeliveredOrder = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.findUnique({
+        where: { orderId },
+        select: {
+          orderId: true,
+          orderNumber: true,
+          orderStatus: true,
+        },
+      });
+
+      if (!order) {
+        return {
+          status: 404,
+          body: {
+            success: false,
+            message: "Order not found",
+          },
+        };
+      }
+
+      if (!["DELIVERED", "CANCELLED"].includes(order.orderStatus)) {
+        return {
+          status: 400,
+          body: {
+            success: false,
+            message: "Only delivered or cancelled orders can be deleted",
+          },
+        };
+      }
+
+      await tx.order.delete({
+        where: { orderId },
+      });
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          message: `Order ${order.orderNumber} deleted successfully`,
+        },
+      };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error("Delete delivered order error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to delete delivered order",
+    });
+  }
+};
 // ============================================================
 // TRACK ORDER - PUBLIC
 // ============================================================

@@ -6,6 +6,7 @@ import {
   getAdminOrderById,
   updateOrderStatus,
   cancelOrder,
+  deleteDeliveredOrder,
   trackOrder,
   getOrderByTrackingToken,
 } from "../controllers/orderController.js";
@@ -58,6 +59,14 @@ router.patch(
   protectAdmin,
   authorizeRoles("ADMIN", "SUPER_ADMIN", "STAFF"),
   cancelOrder,
+);
+
+// Delete a delivered order only
+router.delete(
+  "/admin/:orderId",
+  protectAdmin,
+  authorizeRoles("ADMIN", "SUPER_ADMIN", "STAFF"),
+  deleteDeliveredOrder,
 );
 
 // ============================================================

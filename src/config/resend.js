@@ -67,6 +67,27 @@ function formatCurrency(amount) {
   }).format(Number(amount));
 }
 
+/**
+ * Generate the private order tracking URL.
+ * The URL is sent only to the buyer through email.
+ */
+function getOrderTrackingUrl(order) {
+  const frontendUrl = process.env.FRONTEND_URL;
+
+  if (!frontendUrl) {
+    throw new Error("FRONTEND_URL is not configured.");
+  }
+
+  if (!order.trackingToken) {
+    throw new Error("Order tracking token is missing.");
+  }
+
+  return new URL(
+    `/track-order/${encodeURIComponent(order.trackingToken)}`,
+    frontendUrl,
+  ).toString();
+}
+
 function getEmailWrapper(content) {
   return `
     <div style="
@@ -382,6 +403,10 @@ Thank you for shopping with Samfos Engineering.
 // ============================================================
 
 export async function sendPaymentSuccessfulEmail(order) {
+  // Generate the buyer's private tracking link.
+  const trackingUrl = getOrderTrackingUrl(order);
+  const safeTrackingUrl = escapeHtml(trackingUrl);
+
   const html = getEmailWrapper(`
     <h2 style="color: #082B78;">
       Payment Successful
@@ -424,9 +449,46 @@ export async function sendPaymentSuccessfulEmail(order) {
       Your order will now be prepared for processing and delivery.
     </p>
 
+    <div style="
+      text-align: center;
+      margin: 30px 0;
+    ">
+      <a
+        href="${safeTrackingUrl}"
+        style="
+          display: inline-block;
+          background: #082B78;
+          color: #ffffff;
+          padding: 15px 30px;
+          border-radius: 6px;
+          text-decoration: none;
+          font-weight: bold;
+          font-size: 15px;
+        "
+      >
+        Track Your Order
+      </a>
+    </div>
+
+    <p style="
+      font-size: 13px;
+      color: #666666;
+      text-align: center;
+    ">
+      Click the button above to view your order status and delivery progress.
+    </p>
+
     <p>
-      You can use your order number and tracking information
-      to follow the progress of your order.
+      If the button does not work, copy and paste this link into your browser:
+    </p>
+
+    <p style="
+      word-break: break-all;
+      font-size: 13px;
+    ">
+      <a href="${safeTrackingUrl}" style="color: #082B78;">
+        ${safeTrackingUrl}
+      </a>
     </p>
 
     <p style="margin-top: 30px;">
@@ -449,6 +511,9 @@ Amount Paid: ${formatCurrency(order.totalAmount)}
 Order Status: Paid
 
 Your order will now be processed.
+
+Track your order using the link below:
+${trackingUrl}
 
 Thank you for choosing Samfos Engineering.
     `,
@@ -623,10 +688,13 @@ Samfos Engineering
   });
 }
 
+// ============================================================
+// ADMIN PASSWORD RESET EMAIL
+// ============================================================
+
 export async function sendPasswordResetEmail({ email, name, resetUrl }) {
   const safeName = escapeHtml(name);
   const safeUrl = escapeHtml(resetUrl);
-  // console.log("URL RECEIVED BY EMAIL TEMPLATE:", resetUrl);
 
   const html = getEmailWrapper(`
     <h2 style="color: #082B78;">

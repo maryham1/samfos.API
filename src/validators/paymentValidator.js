@@ -19,6 +19,8 @@ const paymentReferenceParams = z.object({
 export const initializePaymentSchema = z.object({
   body: z.object({
     orderId: z.string().uuid("Invalid order ID"),
+
+    paymentMethod: z.enum(["CARD", "BANK_TRANSFER"]),
   }),
 });
 
