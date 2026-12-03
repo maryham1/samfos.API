@@ -12,6 +12,7 @@ import orderRoutes from "./routes/orderRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import advertisementRoutes from "./routes/advertisementRoutes.js";
 import dashboardRoutes from "./routes/dashboardRoutes.js";
+import websiteContentRoutes from "./routes/websiteContentRoutes.js";
 
 // ============================================================
 // ENVIRONMENT VARIABLES./routes/paymentRoutes.js
@@ -89,6 +90,9 @@ app.use("/payments", paymentRoutes);
 app.use("/advertisements", advertisementRoutes);
 
 app.use("/dashboard", dashboardRoutes);
+
+// Website content
+app.use("/website-content", websiteContentRoutes);
 
 // Contact
 app.use("/contact", contactRoutes);

@@ -222,3 +222,37 @@ enum InventoryMovementType {
   RETURN
   ADJUSTMENT
 }
+
+model SiteImage {
+  id            String      @id @default(uuid())
+  section       SiteSection
+  imageUrl      String
+  imagePublicId String
+  alt           String?
+  displayOrder  Int         @default(0)
+  isActive      Boolean     @default(true)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@index([section, isActive, displayOrder])
+}
+
+model Project {
+  projectId     String   @id @default(uuid())
+  title         String
+  description   String
+  imageUrl      String
+  imagePublicId String
+  icon          String   @default("Sun")
+  published     Boolean  @default(true)
+  displayOrder  Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([published, displayOrder])
+}
+
+enum SiteSection {
+  HERO
+  ABOUT
+}

@@ -760,3 +760,225 @@ Samfos Engineering
     `,
   });
 }
+
+// ============================================================
+// ADMIN / OWNER NEW PAID ORDER EMAIL
+// ============================================================
+
+export async function sendOwnerNewPaidOrderEmail(order, payment) {
+  const ownerEmail = process.env.CONTACT_EMAIL;
+
+  if (!ownerEmail) {
+    throw new Error("CONTACT_EMAIL is not configured.");
+  }
+
+  const itemsHtml = (order.items || [])
+    .map(
+      (item) => `
+        <tr>
+          <td style="padding: 12px; border-bottom: 1px solid #eeeeee;">
+            ${escapeHtml(item.product?.name || "Product")}
+          </td>
+
+          <td style="padding: 12px; text-align: center; border-bottom: 1px solid #eeeeee;">
+            ${escapeHtml(item.quantity)}
+          </td>
+
+          <td style="padding: 12px; text-align: right; border-bottom: 1px solid #eeeeee;">
+            ${formatCurrency(item.unitPrice)}
+          </td>
+
+          <td style="padding: 12px; text-align: right; border-bottom: 1px solid #eeeeee;">
+            ${formatCurrency(item.subtotal)}
+          </td>
+        </tr>
+      `,
+    )
+    .join("");
+
+  const html = getEmailWrapper(`
+    <h2 style="color: #082B78;">
+      New Paid Order Received
+    </h2>
+
+    <div style="
+      background: #f0f9f4;
+      padding: 16px;
+      border-left: 4px solid #16a34a;
+      margin: 20px 0;
+    ">
+      <strong style="color: #15803d;">
+        Payment Successfully Verified by Paystack
+      </strong>
+    </div>
+
+    <p>
+      A buyer has successfully placed and paid for an order
+      on the Samfos Engineering website.
+    </p>
+
+    <div style="
+      background: #f5f7fa;
+      padding: 16px;
+      margin: 20px 0;
+      border-left: 4px solid #00A9E0;
+    ">
+      <p>
+        <strong>Order Number:</strong>
+        ${escapeHtml(order.orderNumber)}
+      </p>
+
+      <p>
+        <strong>Payment Reference:</strong>
+        ${escapeHtml(payment?.reference || "N/A")}
+      </p>
+
+      <p>
+        <strong>Payment Status:</strong>
+        SUCCESS
+      </p>
+
+      <p>
+        <strong>Order Status:</strong>
+        PAID
+      </p>
+    </div>
+
+    <h3 style="color: #082B78;">Customer Information</h3>
+
+    <p>
+      <strong>Name:</strong><br />
+      ${escapeHtml(order.customerName)}
+    </p>
+
+    <p>
+      <strong>Email:</strong><br />
+      ${escapeHtml(order.customerEmail)}
+    </p>
+
+    <p>
+      <strong>Phone:</strong><br />
+      ${escapeHtml(order.customerPhone)}
+    </p>
+
+    <h3 style="color: #082B78;">Ordered Products</h3>
+
+    <table style="
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    ">
+      <thead>
+        <tr style="background: #f5f7fa;">
+          <th style="padding: 12px; text-align: left;">Product</th>
+          <th style="padding: 12px;">Qty</th>
+          <th style="padding: 12px; text-align: right;">Price</th>
+          <th style="padding: 12px; text-align: right;">Subtotal</th>
+        </tr>
+      </thead>
+
+      <tbody>
+        ${itemsHtml}
+      </tbody>
+    </table>
+
+    <div style="
+      margin-top: 20px;
+      text-align: right;
+      line-height: 2;
+    ">
+      <p>
+        Subtotal:
+        <strong>${formatCurrency(order.subtotal)}</strong>
+      </p>
+
+      <p>
+        Delivery Fee:
+        <strong>${formatCurrency(order.deliveryFee)}</strong>
+      </p>
+
+      <p style="font-size: 19px; color: #082B78;">
+        Total Paid:
+        <strong>${formatCurrency(order.totalAmount)}</strong>
+      </p>
+    </div>
+
+    <h3 style="color: #082B78;">Delivery Information</h3>
+
+    <p>
+      <strong>Address:</strong><br />
+      ${escapeHtml(order.deliveryAddress)}
+    </p>
+
+    <p>
+      <strong>City:</strong>
+      ${escapeHtml(order.city)}
+    </p>
+
+    <p>
+      <strong>State:</strong>
+      ${escapeHtml(order.state)}
+    </p>
+
+    ${
+      order.deliveryNote
+        ? `
+          <p>
+            <strong>Delivery Note:</strong><br />
+            ${escapeHtml(order.deliveryNote)}
+          </p>
+        `
+        : ""
+    }
+
+    <p style="margin-top: 25px;">
+      Please log in to your Samfos Engineering admin dashboard
+      to manage and process this order.
+    </p>
+  `);
+
+  const text = `
+NEW PAID ORDER - SAMFOS ENGINEERING
+
+A buyer has successfully placed and paid for an order.
+
+ORDER INFORMATION
+Order Number: ${order.orderNumber}
+Payment Reference: ${payment?.reference || "N/A"}
+Payment Status: SUCCESS
+Order Status: PAID
+
+CUSTOMER INFORMATION
+Name: ${order.customerName}
+Email: ${order.customerEmail}
+Phone: ${order.customerPhone}
+
+ORDERED PRODUCTS
+${(order.items || [])
+  .map(
+    (item) =>
+      `${item.product?.name || "Product"} | Quantity: ${item.quantity} | Unit Price: ${formatCurrency(item.unitPrice)} | Subtotal: ${formatCurrency(item.subtotal)}`,
+  )
+  .join("\n")}
+
+PAYMENT SUMMARY
+Subtotal: ${formatCurrency(order.subtotal)}
+Delivery: ${formatCurrency(order.deliveryFee)}
+Total Paid: ${formatCurrency(order.totalAmount)}
+
+DELIVERY INFORMATION
+Address: ${order.deliveryAddress}
+City: ${order.city}
+State: ${order.state}
+Delivery Note: ${order.deliveryNote || "None"}
+
+Payment successfully verified by Paystack.
+  `;
+
+  return sendEmail({
+    to: ownerEmail,
+    subject: `New Paid Order - ${order.orderNumber}`,
+    html,
+    text,
+  });
+}

@@ -5,6 +5,7 @@ import { prisma } from "../config/db.js";
 
 import {
   sendPaymentSuccessfulEmail,
+  sendOwnerNewPaidOrderEmail,
   sendRefundCompletedEmail,
 } from "../config/resend.js";
 
@@ -95,7 +96,8 @@ const getProcessedOrder = async (orderId) => {
 // - Deduct product stock.
 // - Record inventory movements.
 // - Update payment and order.
-// - Send payment confirmation email.
+// - Send buyer confirmation email.
+// - Notify website owner of the new paid order.
 //
 // ============================================================
 
@@ -335,7 +337,7 @@ const processSuccessfulPayment = async (reference, paystackData) => {
     const completedOrder = await getProcessedOrder(result.order.orderId);
 
     // --------------------------------------------------------
-    // SEND PAYMENT EMAIL
+    // SEND PAYMENT CONFIRMATION TO BUYER
     // --------------------------------------------------------
 
     try {
@@ -346,7 +348,24 @@ const processSuccessfulPayment = async (reference, paystackData) => {
       );
     } catch (emailError) {
       console.error(
-        "Payment confirmation email failed:",
+        "Buyer payment confirmation email failed:",
+        emailError.response?.body || emailError.message,
+      );
+    }
+
+    // --------------------------------------------------------
+    // NOTIFY WEBSITE OWNER OF NEW PAID ORDER
+    // --------------------------------------------------------
+
+    try {
+      await sendOwnerNewPaidOrderEmail(completedOrder, result.payment);
+
+      console.log(
+        `New paid order notification sent to ${process.env.CONTACT_EMAIL}`,
+      );
+    } catch (emailError) {
+      console.error(
+        "Owner paid order notification failed:",
         emailError.response?.body || emailError.message,
       );
     }
@@ -1082,6 +1101,7 @@ export const paystackWebhook = async (req, res) => {
     return res.sendStatus(500);
   }
 };
+
 // ============================================================
 // REFUND PAYMENT - ADMIN
 // ============================================================
